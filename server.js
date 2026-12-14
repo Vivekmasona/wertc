@@ -1,5 +1,4 @@
 const http = require("http");
-const { spawn } = require("child_process");
 const express = require("express");
 const WebSocket = require("ws");
 
@@ -9,164 +8,93 @@ const app = express();
 app.use((req, res, next) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
-  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Expires", "0");
   next();
 });
 
-const mp3Listeners = new Set();
-let ffmpegProc = null;
-let ffmpegAvailable = true;
-let chunksReceived = 0;
-let bytesRelayed = 0;
-let lastInitChunk = null;
-
-function broadcastToListeners(buf) {
-  if (!buf || !buf.length) return;
-  for (const res of mp3Listeners) {
-    try {
-      res.write(buf);
-      bytesRelayed += buf.length;
-    } catch {
-      mp3Listeners.delete(res);
-    }
-  }
-}
-
-function startMp3Encoder() {
-  stopMp3Encoder();
-  if (!ffmpegAvailable) return;
-
-  try {
-    ffmpegProc = spawn("ffmpeg", [
-      "-loglevel", "error",
-      "-i", "pipe:0",
-      "-vn",
-      "-c:a", "libmp3lame",
-      "-b:a", "128k",
-      "-f", "mp3",
-      "pipe:1"
-    ]);
-
-    ffmpegProc.stdout.on("data", (mp3Chunk) => {
-      if (mp3Chunk && mp3Chunk.length) {
-        broadcastToListeners(mp3Chunk);
-      }
-    });
-
-    ffmpegProc.stderr.on("data", () => {});
-
-    ffmpegProc.on("error", (err) => {
-      if (err && err.code === "ENOENT") {
-        ffmpegAvailable = false;
-      }
-      ffmpegProc = null;
-    });
-
-    ffmpegProc.on("close", () => {
-      ffmpegProc = null;
-    });
-  } catch {
-    ffmpegAvailable = false;
-    ffmpegProc = null;
-  }
-}
-
-function stopMp3Encoder() {
-  if (ffmpegProc) {
-    try {
-      if (ffmpegProc.stdin && ffmpegProc.stdin.writable) {
-        ffmpegProc.stdin.end();
-      }
-      ffmpegProc.kill("SIGKILL");
-    } catch {}
-    ffmpegProc = null;
-  }
-}
-
-function handleIncomingAudioChunk(rawData) {
-  const buf = Buffer.isBuffer(rawData)
-    ? rawData
-    : Buffer.from(rawData);
-
-  if (!buf || !buf.length) return;
-  chunksReceived += 1;
-
-  if (!lastInitChunk) {
-    lastInitChunk = Buffer.from(buf);
-  }
-
-  if (ffmpegAvailable) {
-    if (!ffmpegProc) {
-      startMp3Encoder();
-    }
-    if (ffmpegProc && ffmpegProc.stdin && ffmpegProc.stdin.writable) {
-      try {
-        ffmpegProc.stdin.write(buf);
-        return;
-      } catch {}
-    }
-  }
-
-  broadcastToListeners(buf);
-}
+const listeners = new Set();
+let liveChunks = 0;
 
 app.get("/", (req, res) => {
   res.status(200).json({
     ok: true,
-    endpoint: "/stream.mp3",
-    ffmpegAvailable,
-    chunksReceived,
-    bytesRelayed,
-    listeners: mp3Listeners.size
+    mode: "zero-storage-direct-relay",
+    stream: "/stream.mp3",
+    listeners: listeners.size,
+    liveChunks
   });
 });
 
+// Direct live stream endpoint (no history sent, pure real-time feed)
 app.get("/stream.mp3", (req, res) => {
+  req.socket.setNoDelay(true);
+  req.socket.setKeepAlive(true, 15000);
+
   res.writeHead(200, {
-    "Content-Type": ffmpegAvailable ? "audio/mpeg" : "audio/webm",
+    "Content-Type": "audio/webm",
     "Transfer-Encoding": "chunked",
     "Connection": "keep-alive",
     "Cache-Control": "no-store"
   });
 
-  if (!ffmpegAvailable && lastInitChunk) {
-    try {
-      res.write(lastInitChunk);
-    } catch {}
-  }
+  listeners.add(res);
 
-  mp3Listeners.add(res);
-  req.on("close", () => {
-    mp3Listeners.delete(res);
-  });
+  const cleanup = () => {
+    listeners.delete(res);
+  };
+
+  req.on("close", cleanup);
+  req.on("error", cleanup);
+  res.on("error", cleanup);
 });
 
+function relayLiveChunk(data) {
+  if (!listeners.size) return;
+
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+  if (!buf || !buf.length) return;
+
+  liveChunks += 1;
+
+  for (const res of listeners) {
+    if (res.writableEnded || res.destroyed) {
+      listeners.delete(res);
+      continue;
+    }
+
+    // Prevent slow/stalled clients from filling up memory on free tier
+    if (res.writableLength > 262144) {
+      try { res.end(); } catch {}
+      listeners.delete(res);
+      continue;
+    }
+
+    try {
+      res.write(buf);
+    } catch {
+      listeners.delete(res);
+    }
+  }
+}
+
 const server = http.createServer(app);
-const wss = new WebSocket.Server({ server });
+const wss = new WebSocket.Server({
+  server,
+  maxPayload: 2 * 1024 * 1024
+});
 
 wss.on("connection", (ws) => {
   ws.on("message", (data, isBinary) => {
     if (isBinary || Buffer.isBuffer(data) || data instanceof ArrayBuffer) {
-      handleIncomingAudioChunk(data);
-      return;
-    }
-
-    try {
-      const parsed = JSON.parse(data.toString());
-      if (parsed && parsed.type === "stop-stream") {
-        stopMp3Encoder();
-        lastInitChunk = null;
-      }
-    } catch {}
-  });
-
-  ws.on("close", () => {
-    if (wss.clients.size === 0) {
-      stopMp3Encoder();
+      relayLiveChunk(data);
     }
   });
+
+  ws.on("error", () => {});
 });
 
 server.listen(PORT, () => {
-  console.log("WebSocket -> /stream.mp3 relay running on port", PORT);
+  console.log("Lightweight Live FM Relay running on port", PORT);
 });
