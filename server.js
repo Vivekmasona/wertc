@@ -19,15 +19,15 @@ let liveChunks = 0;
 app.get("/", (req, res) => {
   res.status(200).json({
     ok: true,
-    rawFeed: "/feed",
+    status: "live",
     streamPage: "/stream.mp3",
+    rawFeed: "/feed",
     hasInitChunk: Boolean(webmInitChunk),
     listeners: rawStreamClients.size,
     liveChunks
   });
 });
 
-// Raw binary chunk feed consumed by <audio> and Web Audio listener
 app.get("/feed", (req, res) => {
   req.socket.setNoDelay(true);
   req.socket.setKeepAlive(true, 15000);
@@ -40,24 +40,16 @@ app.get("/feed", (req, res) => {
   });
 
   if (webmInitChunk) {
-    try {
-      res.write(webmInitChunk);
-    } catch {}
+    try { res.write(webmInitChunk); } catch {}
   }
 
   rawStreamClients.add(res);
-
-  const cleanup = () => {
-    rawStreamClients.delete(res);
-  };
-
+  const cleanup = () => rawStreamClients.delete(res);
   req.on("close", cleanup);
   req.on("error", cleanup);
   res.on("error", cleanup);
 });
 
-// Direct /stream.mp3 endpoint: serves a clean player page on browser GET
-// or raw stream if Accept header requests audio/*
 app.get("/stream.mp3", (req, res) => {
   const accept = String(req.headers.accept || "");
   if (accept.includes("audio/") && !accept.includes("text/html")) {
@@ -88,16 +80,10 @@ app.get("/stream.mp3", (req, res) => {
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
-      min-height: 100dvh;
-      background: #070709;
-      color: #f4f4f6;
+      min-height: 100dvh; background: #070709; color: #f4f4f6;
       font-family: system-ui, -apple-system, sans-serif;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      gap: 16px;
-      padding: 20px;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      gap: 16px; padding: 20px;
     }
     h2 { font-size: 1.15rem; font-weight: 800; }
     p { font-size: 0.85rem; color: #a1a1aa; }
@@ -112,7 +98,7 @@ app.get("/stream.mp3", (req, res) => {
     const aud = document.getElementById("aud");
     const st = document.getElementById("st");
     aud.addEventListener("playing", () => { st.textContent = "Live Audio Playing"; });
-    aud.addEventListener("waiting", () => { st.textContent = "Connecting to live stream..."; });
+    aud.addEventListener("waiting", () => { st.textContent = "Waiting for live stream..."; });
     aud.addEventListener("error", () => { st.textContent = "Stream offline — start broadcast on Host"; });
   </script>
 </body>
@@ -123,11 +109,9 @@ function relayLiveChunk(data) {
   const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
   if (!buf || !buf.length) return;
 
-  // Store only the first WebM init segment so late listeners can decode Opus
   if (!webmInitChunk) {
     webmInitChunk = Buffer.from(buf);
   }
-
   liveChunks += 1;
 
   for (const res of rawStreamClients) {
@@ -155,6 +139,7 @@ const wss = new WebSocket.Server({
 });
 
 wss.on("connection", (ws) => {
+  console.log("Host WS connected");
   ws.on("message", (data, isBinary) => {
     if (isBinary || Buffer.isBuffer(data) || data instanceof ArrayBuffer) {
       relayLiveChunk(data);
@@ -169,14 +154,17 @@ wss.on("connection", (ws) => {
   });
 
   ws.on("close", () => {
+    console.log("Host WS closed");
     if (wss.clients.size === 0) {
       webmInitChunk = null;
     }
   });
 
-  ws.on("error", () => {});
+  ws.on("error", (err) => {
+    console.error("WS client error:", err.message);
+  });
 });
 
-server.listen(PORT, () => {
-  console.log("BiharFM Live Relay listening on port", PORT);
+server.listen(PORT, "0.0.0.0", () => {
+  console.log("Server running on port", PORT);
 });
