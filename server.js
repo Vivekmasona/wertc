@@ -1,8 +1,10 @@
 const http = require("http");
-const { spawn } = require("child_process");
 const express = require("express");
 const WebSocket = require("ws");
-const { RTCPeerConnection } = require("@roamhq/wrtc");
+const wrtc = require("@roamhq/wrtc");
+
+const { RTCPeerConnection } = wrtc;
+const RTCAudioSink = wrtc.nonstandard && wrtc.nonstandard.RTCAudioSink;
 
 const PORT = process.env.PORT || 3000;
 const app = express();
@@ -14,27 +16,55 @@ app.use((req, res, next) => {
 });
 
 const listeners = new Set();
-let initWebmHeader = null;
-let ffmpegProc = null;
-let pcmInterval = null;
-let latestPcmFrame = null;
+let activeSink = null;
+let audioFramesCount = 0;
+
+function createStreamingWavHeader(sampleRate = 48000, channels = 1, bitsPerSample = 16) {
+  const byteRate = sampleRate * channels * (bitsPerSample / 8);
+  const blockAlign = channels * (bitsPerSample / 8);
+  const buf = Buffer.alloc(44);
+
+  buf.write("RIFF", 0);
+  buf.writeUInt32LE(0xffffffff, 4); // Unknown size for live stream
+  buf.write("WAVE", 8);
+  buf.write("fmt ", 12);
+  buf.writeUInt32LE(16, 16); // PCM chunk size
+  buf.writeUInt16LE(1, 20);  // PCM format
+  buf.writeUInt16LE(channels, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(byteRate, 28);
+  buf.writeUInt16LE(blockAlign, 32);
+  buf.writeUInt16LE(bitsPerSample, 34);
+  buf.write("data", 36);
+  buf.writeUInt32LE(0xffffffff, 40);
+
+  return buf;
+}
+
+let streamHeader = createStreamingWavHeader(48000, 1, 16);
 
 app.get("/", (req, res) => {
-  res.status(200).send("WebRTC to /stream.webm Relay Active");
+  res.status(200).json({
+    ok: true,
+    service: "wertc-relay",
+    hasAudioSink: Boolean(RTCAudioSink),
+    activeSink: Boolean(activeSink),
+    audioFramesCount,
+    listeners: listeners.size
+  });
 });
 
-// Central /stream.webm endpoint for listeners
 app.get("/stream.webm", (req, res) => {
   res.writeHead(200, {
-    "Content-Type": "audio/webm",
+    "Content-Type": "audio/wav",
     "Transfer-Encoding": "chunked",
     "Connection": "keep-alive",
     "Cache-Control": "no-store"
   });
 
-  if (initWebmHeader) {
-    try { res.write(initWebmHeader); } catch {}
-  }
+  try {
+    res.write(streamHeader);
+  } catch {}
 
   listeners.add(res);
   req.on("close", () => {
@@ -42,81 +72,52 @@ app.get("/stream.webm", (req, res) => {
   });
 });
 
-function startWebmEncoder() {
-  stopWebmEncoder();
-
-  // Expect 48kHz, mono, 16-bit signed little-endian PCM from WebRTC audio sink
-  ffmpegProc = spawn("ffmpeg", [
-    "-y",
-    "-f", "s16le",
-    "-ar", "48000",
-    "-ac", "1",
-    "-i", "pipe:0",
-    "-c:a", "libopus",
-    "-b:a", "128k",
-    "-f", "webm",
-    "pipe:1"
-  ]);
-
-  ffmpegProc.stdout.on("data", (chunk) => {
-    if (!chunk || !chunk.length) return;
-    if (!initWebmHeader) {
-      initWebmHeader = Buffer.from(chunk);
-    }
-    for (const clientRes of listeners) {
-      try {
-        clientRes.write(chunk);
-      } catch {
-        listeners.delete(clientRes);
-      }
-    }
-  });
-
-  ffmpegProc.stderr.on("data", () => {});
-  ffmpegProc.on("close", () => {
-    ffmpegProc = null;
-  });
-}
-
-function stopWebmEncoder() {
-  if (pcmInterval) {
-    clearInterval(pcmInterval);
-    pcmInterval = null;
+function pushAudioPcm(samples, sampleRate = 48000, channels = 1) {
+  if (!samples || !samples.buffer) return;
+  if (sampleRate !== 48000 || channels !== 1) {
+    streamHeader = createStreamingWavHeader(sampleRate || 48000, channels || 1, 16);
   }
-  latestPcmFrame = null;
-  if (ffmpegProc) {
-    try { ffmpegProc.kill("SIGKILL"); } catch {}
-    ffmpegProc = null;
+
+  const pcmBuf = Buffer.from(
+    samples.buffer,
+    samples.byteOffset,
+    samples.byteLength
+  );
+  audioFramesCount += 1;
+
+  for (const clientRes of listeners) {
+    try {
+      clientRes.write(pcmBuf);
+    } catch {
+      listeners.delete(clientRes);
+    }
   }
 }
 
-function attachAudioTrackToWebm(track) {
-  const { RTCDataChannel } = require("@roamhq/wrtc");
-  const { nonstandard } = require("@roamhq/wrtc");
-  if (!nonstandard || !nonstandard.RTCVideoSink && !nonstandard.RTCAudioSink) {
+function cleanupSink() {
+  if (activeSink) {
+    try { activeSink.stop(); } catch {}
+    activeSink = null;
+  }
+}
+
+function attachAudioTrack(track) {
+  cleanupSink();
+  if (!RTCAudioSink) {
+    console.error("RTCAudioSink not available in @roamhq/wrtc");
     return;
   }
 
-  startWebmEncoder();
-  const sink = new nonstandard.RTCAudioSink(track);
+  const sink = new RTCAudioSink(track);
+  activeSink = sink;
 
-  sink.ondata = (data) => {
-    // data.samples is Int16Array, data.sampleRate is usually 48000
-    if (data && data.samples && data.samples.buffer) {
-      latestPcmFrame = Buffer.from(
-        data.samples.buffer,
-        data.samples.byteOffset,
-        data.samples.byteLength
-      );
-      if (ffmpegProc && ffmpegProc.stdin && ffmpegProc.stdin.writable) {
-        try { ffmpegProc.stdin.write(latestPcmFrame); } catch {}
-      }
-    }
+  sink.ondata = (event) => {
+    if (!event || !event.samples) return;
+    pushAudioPcm(event.samples, event.sampleRate || 48000, event.channelCount || 1);
   };
 
   track.addEventListener("ended", () => {
-    try { sink.stop(); } catch {}
-    stopWebmEncoder();
+    cleanupSink();
   });
 }
 
@@ -142,7 +143,7 @@ wss.on("connection", (ws) => {
 
       pc.ontrack = (event) => {
         if (event.track && event.track.kind === "audio") {
-          attachAudioTrackToWebm(event.track);
+          attachAudioTrack(event.track);
         }
       };
 
@@ -155,20 +156,24 @@ wss.on("connection", (ws) => {
         }
       };
 
-      await pc.setRemoteDescription({ type: "offer", sdp: msg.sdp });
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
+      try {
+        await pc.setRemoteDescription({ type: "offer", sdp: msg.sdp });
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
 
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({
-          type: "webrtc-answer",
-          sdp: pc.localDescription.sdp
-        }));
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({
+            type: "webrtc-answer",
+            sdp: pc.localDescription.sdp
+          }));
+        }
+      } catch (err) {
+        console.error("SDP error:", err.message);
       }
     } else if (msg.type === "webrtc-candidate" && msg.candidate && pc) {
       try { await pc.addIceCandidate(msg.candidate); } catch {}
     } else if (msg.type === "stop-stream") {
-      stopWebmEncoder();
+      cleanupSink();
       if (pc) {
         try { pc.close(); } catch {}
         pc = null;
@@ -177,6 +182,7 @@ wss.on("connection", (ws) => {
   });
 
   ws.on("close", () => {
+    cleanupSink();
     if (pc) {
       try { pc.close(); } catch {}
       pc = null;
@@ -185,5 +191,5 @@ wss.on("connection", (ws) => {
 });
 
 server.listen(PORT, () => {
-  console.log("Server running on port", PORT);
+  console.log("Server listening on", PORT);
 });
