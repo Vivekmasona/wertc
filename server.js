@@ -1,4 +1,5 @@
 const http = require("http");
+const { spawn } = require("child_process");
 const express = require("express");
 const WebSocket = require("ws");
 const wrtc = require("@roamhq/wrtc");
@@ -11,60 +12,97 @@ const app = express();
 
 app.use((req, res, next) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
   next();
 });
 
-const pcmListeners = new Set();
+const mp3Listeners = new Set();
 let activeSink = null;
+let ffmpegProc = null;
+let ffmpegAvailable = true;
 let audioFramesCount = 0;
 let nonZeroFramesCount = 0;
-let totalBytesSent = 0;
 let lastSampleRate = 48000;
 let lastChannels = 1;
 
-function makeRateHeader(sampleRate) {
-  const b = Buffer.alloc(4);
-  b.writeUInt32LE(Number(sampleRate) || 48000, 0);
-  return b;
+function createWavHeader(sampleRate = 48000, channels = 1, bitsPerSample = 16) {
+  const byteRate = sampleRate * channels * (bitsPerSample / 8);
+  const blockAlign = channels * (bitsPerSample / 8);
+  const buf = Buffer.alloc(44);
+  buf.write("RIFF", 0);
+  buf.writeUInt32LE(0x7fffffff, 4);
+  buf.write("WAVE", 8);
+  buf.write("fmt ", 12);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(channels, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(byteRate, 28);
+  buf.writeUInt16LE(blockAlign, 32);
+  buf.writeUInt16LE(bitsPerSample, 34);
+  buf.write("data", 36);
+  buf.writeUInt32LE(0x7fffffff, 40);
+  return buf;
 }
 
-app.get("/", (req, res) => {
-  res.status(200).json({
-    ok: true,
-    hasAudioSink: Boolean(RTCAudioSink),
-    activeSink: Boolean(activeSink),
-    audioFramesCount,
-    nonZeroFramesCount,
-    totalBytesSent,
-    lastSampleRate,
-    lastChannels,
-    pcmListeners: pcmListeners.size
-  });
-});
+function broadcastChunk(buf) {
+  for (const res of mp3Listeners) {
+    try {
+      res.write(buf);
+    } catch {
+      mp3Listeners.delete(res);
+    }
+  }
+}
 
-app.get("/pcm", (req, res) => {
-  res.writeHead(200, {
-    "Content-Type": "application/octet-stream",
-    "Transfer-Encoding": "chunked",
-    "Connection": "keep-alive",
-    "Cache-Control": "no-store"
-  });
+function startMp3Encoder(sampleRate = 48000, channels = 1) {
+  stopMp3Encoder();
+  if (!ffmpegAvailable) return;
 
   try {
-    res.write(makeRateHeader(lastSampleRate));
-  } catch {}
+    ffmpegProc = spawn("ffmpeg", [
+      "-loglevel", "error",
+      "-f", "s16le",
+      "-ar", String(sampleRate),
+      "-ac", String(channels),
+      "-i", "pipe:0",
+      "-c:a", "libmp3lame",
+      "-b:a", "128k",
+      "-f", "mp3",
+      "pipe:1"
+    ]);
 
-  pcmListeners.add(res);
-  req.on("close", () => {
-    pcmListeners.delete(res);
-  });
-});
+    ffmpegProc.stdout.on("data", (chunk) => {
+      if (chunk && chunk.length) {
+        broadcastChunk(chunk);
+      }
+    });
 
-// Keep /stream.webm working too
-app.get("/stream.webm", (req, res) => {
-  res.redirect(302, "/pcm");
-});
+    ffmpegProc.stderr.on("data", () => {});
+
+    ffmpegProc.on("error", (err) => {
+      if (err && err.code === "ENOENT") {
+        ffmpegAvailable = false;
+      }
+      ffmpegProc = null;
+    });
+
+    ffmpegProc.on("close", () => {
+      ffmpegProc = null;
+    });
+  } catch {
+    ffmpegAvailable = false;
+    ffmpegProc = null;
+  }
+}
+
+function stopMp3Encoder() {
+  if (ffmpegProc) {
+    try { ffmpegProc.kill("SIGKILL"); } catch {}
+    ffmpegProc = null;
+  }
+}
 
 function hasNonZero(int16Arr) {
   for (let i = 0; i < int16Arr.length; i += 8) {
@@ -73,53 +111,43 @@ function hasNonZero(int16Arr) {
   return false;
 }
 
-function broadcastPcm(buf) {
-  for (const clientRes of pcmListeners) {
-    try {
-      clientRes.write(buf);
-      totalBytesSent += buf.length;
-    } catch {
-      pcmListeners.delete(clientRes);
-    }
-  }
-}
-
-function pushAudioPcm(samples, sampleRate, channels) {
+function pushPcmSamples(samples, sampleRate, channels) {
   if (!samples || !samples.buffer) return;
 
   const sr = Number(sampleRate) || 48000;
   const ch = Number(channels) || 1;
-  lastSampleRate = sr;
-  lastChannels = ch;
 
   audioFramesCount += 1;
   if (hasNonZero(samples)) {
     nonZeroFramesCount += 1;
   }
 
-  // Convert multi-channel interleaved Int16 to mono Int16 if needed
-  let monoSamples;
-  if (ch > 1 && samples.length >= ch) {
-    const monoLen = Math.floor(samples.length / ch);
-    monoSamples = new Int16Array(monoLen);
-    for (let i = 0; i < monoLen; i++) {
-      let sum = 0;
-      for (let c = 0; c < ch; c++) {
-        sum += samples[i * ch + c];
-      }
-      monoSamples[i] = Math.max(-32768, Math.min(32767, Math.round(sum / ch)));
+  if (!ffmpegProc && ffmpegAvailable) {
+    startMp3Encoder(sr, ch);
+  } else if (sr !== lastSampleRate || ch !== lastChannels) {
+    lastSampleRate = sr;
+    lastChannels = ch;
+    if (ffmpegAvailable) {
+      startMp3Encoder(sr, ch);
     }
-  } else {
-    monoSamples = samples;
   }
 
+  lastSampleRate = sr;
+  lastChannels = ch;
+
   const pcmBuf = Buffer.from(
-    monoSamples.buffer,
-    monoSamples.byteOffset,
-    monoSamples.byteLength
+    samples.buffer,
+    samples.byteOffset,
+    samples.byteLength
   );
 
-  broadcastPcm(pcmBuf);
+  if (ffmpegProc && ffmpegProc.stdin && ffmpegProc.stdin.writable) {
+    try {
+      ffmpegProc.stdin.write(pcmBuf);
+    } catch {}
+  } else if (!ffmpegAvailable) {
+    broadcastChunk(pcmBuf);
+  }
 }
 
 function cleanupSink() {
@@ -127,6 +155,7 @@ function cleanupSink() {
     try { activeSink.stop(); } catch {}
     activeSink = null;
   }
+  stopMp3Encoder();
 }
 
 function attachAudioTrack(track) {
@@ -138,7 +167,7 @@ function attachAudioTrack(track) {
 
   sink.ondata = (event) => {
     if (!event || !event.samples) return;
-    pushAudioPcm(event.samples, event.sampleRate, event.channelCount);
+    pushPcmSamples(event.samples, event.sampleRate, event.channelCount);
   };
 
   track.addEventListener("ended", () => {
@@ -146,11 +175,52 @@ function attachAudioTrack(track) {
   });
 }
 
+app.get("/", (req, res) => {
+  res.status(200).json({
+    ok: true,
+    streamUrl: "/stream.mp3",
+    ffmpegAvailable,
+    hasAudioSink: Boolean(RTCAudioSink),
+    activeSink: Boolean(activeSink),
+    audioFramesCount,
+    nonZeroFramesCount,
+    listeners: mp3Listeners.size
+  });
+});
+
+app.get("/stream.mp3", (req, res) => {
+  const isMp3 = ffmpegAvailable;
+  res.writeHead(200, {
+    "Content-Type": isMp3 ? "audio/mpeg" : "audio/wav",
+    "Transfer-Encoding": "chunked",
+    "Connection": "keep-alive",
+    "Cache-Control": "no-store"
+  });
+
+  if (!isMp3) {
+    try { res.write(createWavHeader(lastSampleRate, lastChannels, 16)); } catch {}
+  }
+
+  mp3Listeners.add(res);
+  req.on("close", () => {
+    mp3Listeners.delete(res);
+  });
+});
+
 const server = http.createServer(app);
 const wss = new WebSocket.Server({ server });
 
 wss.on("connection", (ws) => {
   let pc = null;
+  let candidateQueue = [];
+
+  async function flushCandidates() {
+    if (!pc || !pc.remoteDescription) return;
+    while (candidateQueue.length > 0) {
+      const c = candidateQueue.shift();
+      try { await pc.addIceCandidate(c); } catch {}
+    }
+  }
 
   ws.on("message", async (raw) => {
     let msg;
@@ -161,9 +231,13 @@ wss.on("connection", (ws) => {
       if (pc) {
         try { pc.close(); } catch {}
       }
+      candidateQueue = [];
 
       pc = new RTCPeerConnection({
-        iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
+        iceServers: [
+          { urls: "stun:stun.l.google.com:19302" },
+          { urls: "stun:stun1.l.google.com:19302" }
+        ]
       });
 
       pc.ontrack = (event) => {
@@ -192,11 +266,16 @@ wss.on("connection", (ws) => {
             sdp: pc.localDescription.sdp
           }));
         }
+        await flushCandidates();
       } catch (err) {
         console.error("SDP error:", err.message);
       }
     } else if (msg.type === "webrtc-candidate" && msg.candidate && pc) {
-      try { await pc.addIceCandidate(msg.candidate); } catch {}
+      if (pc.remoteDescription) {
+        try { await pc.addIceCandidate(msg.candidate); } catch {}
+      } else {
+        candidateQueue.push(msg.candidate);
+      }
     } else if (msg.type === "stop-stream") {
       cleanupSink();
       if (pc) {
@@ -216,5 +295,5 @@ wss.on("connection", (ws) => {
 });
 
 server.listen(PORT, () => {
-  console.log("Server listening on", PORT);
+  console.log("Relay listening on port", PORT);
 });
