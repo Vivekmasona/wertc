@@ -18,6 +18,9 @@ app.use((req, res, next) => {
 const listeners = new Set();
 let activeSink = null;
 let audioFramesCount = 0;
+let pendingChunks = [];
+let pendingBytes = 0;
+const TARGET_CHUNK_BYTES = 9600; // ~100ms at 48kHz mono 16-bit
 
 function createStreamingWavHeader(sampleRate = 48000, channels = 1, bitsPerSample = 16) {
   const byteRate = sampleRate * channels * (bitsPerSample / 8);
@@ -25,23 +28,23 @@ function createStreamingWavHeader(sampleRate = 48000, channels = 1, bitsPerSampl
   const buf = Buffer.alloc(44);
 
   buf.write("RIFF", 0);
-  buf.writeUInt32LE(0xffffffff, 4); // Unknown size for live stream
+  buf.writeUInt32LE(0x7fffffff, 4);
   buf.write("WAVE", 8);
   buf.write("fmt ", 12);
-  buf.writeUInt32LE(16, 16); // PCM chunk size
-  buf.writeUInt16LE(1, 20);  // PCM format
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
   buf.writeUInt16LE(channels, 22);
   buf.writeUInt32LE(sampleRate, 24);
   buf.writeUInt32LE(byteRate, 28);
   buf.writeUInt16LE(blockAlign, 32);
   buf.writeUInt16LE(bitsPerSample, 34);
   buf.write("data", 36);
-  buf.writeUInt32LE(0xffffffff, 40);
+  buf.writeUInt32LE(0x7fffffff, 40);
 
   return buf;
 }
 
-let streamHeader = createStreamingWavHeader(48000, 1, 16);
+const streamHeader = createStreamingWavHeader(48000, 1, 16);
 
 app.get("/", (req, res) => {
   res.status(200).json({
@@ -72,25 +75,34 @@ app.get("/stream.webm", (req, res) => {
   });
 });
 
-function pushAudioPcm(samples, sampleRate = 48000, channels = 1) {
-  if (!samples || !samples.buffer) return;
-  if (sampleRate !== 48000 || channels !== 1) {
-    streamHeader = createStreamingWavHeader(sampleRate || 48000, channels || 1, 16);
+function broadcastAudio(buf) {
+  for (const clientRes of listeners) {
+    try {
+      clientRes.write(buf);
+    } catch {
+      listeners.delete(clientRes);
+    }
   }
+}
+
+function pushAudioPcm(samples) {
+  if (!samples || !samples.buffer) return;
 
   const pcmBuf = Buffer.from(
     samples.buffer,
     samples.byteOffset,
     samples.byteLength
   );
-  audioFramesCount += 1;
 
-  for (const clientRes of listeners) {
-    try {
-      clientRes.write(pcmBuf);
-    } catch {
-      listeners.delete(clientRes);
-    }
+  audioFramesCount += 1;
+  pendingChunks.push(pcmBuf);
+  pendingBytes += pcmBuf.length;
+
+  if (pendingBytes >= TARGET_CHUNK_BYTES) {
+    const merged = Buffer.concat(pendingChunks, pendingBytes);
+    pendingChunks = [];
+    pendingBytes = 0;
+    broadcastAudio(merged);
   }
 }
 
@@ -99,6 +111,8 @@ function cleanupSink() {
     try { activeSink.stop(); } catch {}
     activeSink = null;
   }
+  pendingChunks = [];
+  pendingBytes = 0;
 }
 
 function attachAudioTrack(track) {
@@ -113,7 +127,7 @@ function attachAudioTrack(track) {
 
   sink.ondata = (event) => {
     if (!event || !event.samples) return;
-    pushAudioPcm(event.samples, event.sampleRate || 48000, event.channelCount || 1);
+    pushAudioPcm(event.samples);
   };
 
   track.addEventListener("ended", () => {
