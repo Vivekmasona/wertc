@@ -15,38 +15,18 @@ app.use((req, res, next) => {
   next();
 });
 
-const listeners = new Set();
+const pcmListeners = new Set();
 let activeSink = null;
 let audioFramesCount = 0;
 let nonZeroFramesCount = 0;
+let totalBytesSent = 0;
 let lastSampleRate = 48000;
 let lastChannels = 1;
-let streamHeader = createStreamingWavHeader(48000, 1, 16);
 
-let pendingChunks = [];
-let pendingBytes = 0;
-const TARGET_CHUNK_BYTES = 9600;
-
-function createStreamingWavHeader(sampleRate = 48000, channels = 1, bitsPerSample = 16) {
-  const byteRate = sampleRate * channels * (bitsPerSample / 8);
-  const blockAlign = channels * (bitsPerSample / 8);
-  const buf = Buffer.alloc(44);
-
-  buf.write("RIFF", 0);
-  buf.writeUInt32LE(0xffffffff, 4);
-  buf.write("WAVE", 8);
-  buf.write("fmt ", 12);
-  buf.writeUInt32LE(16, 16);
-  buf.writeUInt16LE(1, 20);
-  buf.writeUInt16LE(channels, 22);
-  buf.writeUInt32LE(sampleRate, 24);
-  buf.writeUInt32LE(byteRate, 28);
-  buf.writeUInt16LE(blockAlign, 32);
-  buf.writeUInt16LE(bitsPerSample, 34);
-  buf.write("data", 36);
-  buf.writeUInt32LE(0xffffffff, 40);
-
-  return buf;
+function makeRateHeader(sampleRate) {
+  const b = Buffer.alloc(4);
+  b.writeUInt32LE(Number(sampleRate) || 48000, 0);
+  return b;
 }
 
 app.get("/", (req, res) => {
@@ -56,45 +36,52 @@ app.get("/", (req, res) => {
     activeSink: Boolean(activeSink),
     audioFramesCount,
     nonZeroFramesCount,
+    totalBytesSent,
     lastSampleRate,
     lastChannels,
-    listeners: listeners.size
+    pcmListeners: pcmListeners.size
   });
 });
 
-app.get("/stream.webm", (req, res) => {
+app.get("/pcm", (req, res) => {
   res.writeHead(200, {
-    "Content-Type": "audio/wav",
+    "Content-Type": "application/octet-stream",
     "Transfer-Encoding": "chunked",
     "Connection": "keep-alive",
     "Cache-Control": "no-store"
   });
 
   try {
-    res.write(streamHeader);
+    res.write(makeRateHeader(lastSampleRate));
   } catch {}
 
-  listeners.add(res);
+  pcmListeners.add(res);
   req.on("close", () => {
-    listeners.delete(res);
+    pcmListeners.delete(res);
   });
 });
 
-function broadcastAudio(buf) {
-  for (const clientRes of listeners) {
-    try {
-      clientRes.write(buf);
-    } catch {
-      listeners.delete(clientRes);
-    }
-  }
-}
+// Keep /stream.webm working too
+app.get("/stream.webm", (req, res) => {
+  res.redirect(302, "/pcm");
+});
 
-function hasNonZeroSamples(int16Arr) {
+function hasNonZero(int16Arr) {
   for (let i = 0; i < int16Arr.length; i += 8) {
     if (int16Arr[i] !== 0) return true;
   }
   return false;
+}
+
+function broadcastPcm(buf) {
+  for (const clientRes of pcmListeners) {
+    try {
+      clientRes.write(buf);
+      totalBytesSent += buf.length;
+    } catch {
+      pcmListeners.delete(clientRes);
+    }
+  }
 }
 
 function pushAudioPcm(samples, sampleRate, channels) {
@@ -102,33 +89,37 @@ function pushAudioPcm(samples, sampleRate, channels) {
 
   const sr = Number(sampleRate) || 48000;
   const ch = Number(channels) || 1;
-
-  if (sr !== lastSampleRate || ch !== lastChannels) {
-    lastSampleRate = sr;
-    lastChannels = ch;
-    streamHeader = createStreamingWavHeader(sr, ch, 16);
-  }
+  lastSampleRate = sr;
+  lastChannels = ch;
 
   audioFramesCount += 1;
-  if (hasNonZeroSamples(samples)) {
+  if (hasNonZero(samples)) {
     nonZeroFramesCount += 1;
   }
 
+  // Convert multi-channel interleaved Int16 to mono Int16 if needed
+  let monoSamples;
+  if (ch > 1 && samples.length >= ch) {
+    const monoLen = Math.floor(samples.length / ch);
+    monoSamples = new Int16Array(monoLen);
+    for (let i = 0; i < monoLen; i++) {
+      let sum = 0;
+      for (let c = 0; c < ch; c++) {
+        sum += samples[i * ch + c];
+      }
+      monoSamples[i] = Math.max(-32768, Math.min(32767, Math.round(sum / ch)));
+    }
+  } else {
+    monoSamples = samples;
+  }
+
   const pcmBuf = Buffer.from(
-    samples.buffer,
-    samples.byteOffset,
-    samples.byteLength
+    monoSamples.buffer,
+    monoSamples.byteOffset,
+    monoSamples.byteLength
   );
 
-  pendingChunks.push(pcmBuf);
-  pendingBytes += pcmBuf.length;
-
-  if (pendingBytes >= TARGET_CHUNK_BYTES) {
-    const merged = Buffer.concat(pendingChunks, pendingBytes);
-    pendingChunks = [];
-    pendingBytes = 0;
-    broadcastAudio(merged);
-  }
+  broadcastPcm(pcmBuf);
 }
 
 function cleanupSink() {
@@ -136,8 +127,6 @@ function cleanupSink() {
     try { activeSink.stop(); } catch {}
     activeSink = null;
   }
-  pendingChunks = [];
-  pendingBytes = 0;
 }
 
 function attachAudioTrack(track) {
