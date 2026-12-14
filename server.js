@@ -1,10 +1,6 @@
 const http = require("http");
 const express = require("express");
 const WebSocket = require("ws");
-const wrtc = require("@roamhq/wrtc");
-
-const { RTCPeerConnection, RTCIceCandidate } = wrtc;
-const RTCAudioSink = wrtc.nonstandard && wrtc.nonstandard.RTCAudioSink;
 
 const PORT = process.env.PORT || 3000;
 const app = express();
@@ -16,253 +12,159 @@ app.use((req, res, next) => {
   next();
 });
 
-const listeners = new Set();
-let activeSink = null;
-let lastSampleRate = 48000;
-let lastChannels = 1;
-let wavHeader = createWavHeader(48000, 1, 16);
-let isLive = false;
-let lastFrameAt = 0;
-let framesCount = 0;
+const rawStreamClients = new Set();
+let webmInitChunk = null;
+let liveChunks = 0;
 
-function createWavHeader(sampleRate = 48000, channels = 1, bitsPerSample = 16) {
-  const byteRate = sampleRate * channels * (bitsPerSample / 8);
-  const blockAlign = channels * (bitsPerSample / 8);
-  const buf = Buffer.alloc(44);
-  buf.write("RIFF", 0);
-  buf.writeUInt32LE(0xffffffff, 4);
-  buf.write("WAVE", 8);
-  buf.write("fmt ", 12);
-  buf.writeUInt32LE(16, 16);
-  buf.writeUInt16LE(1, 20);
-  buf.writeUInt16LE(channels, 22);
-  buf.writeUInt32LE(sampleRate, 24);
-  buf.writeUInt32LE(byteRate, 28);
-  buf.writeUInt16LE(blockAlign, 32);
-  buf.writeUInt16LE(bitsPerSample, 34);
-  buf.write("data", 36);
-  buf.writeUInt32LE(0xffffffff, 40);
-  return buf;
-}
-
-setInterval(() => {
-  if (isLive && Date.now() - lastFrameAt > 3000) {
-    isLive = false;
-  }
-  for (const res of listeners) {
-    if (res.writableEnded || res.destroyed) {
-      listeners.delete(res);
-    }
-  }
-}, 3000);
-
-function pushPcmInstant(samples, sampleRate, channels) {
-  if (!samples || !samples.buffer) return;
-
-  const sr = Number(sampleRate) || 48000;
-  const ch = Number(channels) || 1;
-
-  if (sr !== lastSampleRate || ch !== lastChannels) {
-    lastSampleRate = sr;
-    lastChannels = ch;
-    wavHeader = createWavHeader(sr, ch, 16);
-  }
-
-  isLive = true;
-  lastFrameAt = Date.now();
-  framesCount += 1;
-
-  if (!listeners.size) return;
-
-  const pcmBuf = Buffer.from(
-    samples.buffer,
-    samples.byteOffset,
-    samples.byteLength
-  );
-
-  for (const res of listeners) {
-    if (res.writableEnded || res.destroyed) {
-      listeners.delete(res);
-      continue;
-    }
-    if (res.writableLength > 131072) {
-      try { res.end(); } catch {}
-      listeners.delete(res);
-      continue;
-    }
-    try {
-      res.write(pcmBuf);
-    } catch {
-      listeners.delete(res);
-    }
-  }
-}
-
-function cleanupSink() {
-  if (activeSink) {
-    try { activeSink.stop(); } catch {}
-    activeSink = null;
-  }
-  isLive = false;
-}
-
-function attachAudioTrack(track) {
-  cleanupSink();
-  if (!RTCAudioSink) return;
-
-  const sink = new RTCAudioSink(track);
-  activeSink = sink;
-
-  sink.ondata = (event) => {
-    if (!event || !event.samples) return;
-    pushPcmInstant(event.samples, event.sampleRate, event.channelCount);
-  };
-
-  track.addEventListener("ended", () => {
-    cleanupSink();
+app.get("/", (req, res) => {
+  res.status(200).json({
+    ok: true,
+    status: "live",
+    streamPage: "/stream.mp3",
+    rawFeed: "/feed",
+    hasInitChunk: Boolean(webmInitChunk),
+    listeners: rawStreamClients.size,
+    liveChunks
   });
-}
+});
 
-function openAudioStream(req, res) {
+app.get("/feed", (req, res) => {
   req.socket.setNoDelay(true);
-  req.socket.setKeepAlive(true, 10000);
+  req.socket.setKeepAlive(true, 15000);
 
   res.writeHead(200, {
-    "Content-Type": "audio/wav",
+    "Content-Type": "audio/webm",
     "Transfer-Encoding": "chunked",
     "Connection": "keep-alive",
     "Cache-Control": "no-store"
   });
 
-  try {
-    res.write(wavHeader);
-  } catch {}
+  if (webmInitChunk) {
+    try { res.write(webmInitChunk); } catch {}
+  }
 
-  listeners.add(res);
-  const cleanup = () => listeners.delete(res);
+  rawStreamClients.add(res);
+  const cleanup = () => rawStreamClients.delete(res);
   req.on("close", cleanup);
   req.on("error", cleanup);
   res.on("error", cleanup);
-}
-
-app.get("/", (req, res) => {
-  res.status(200).json({
-    ok: true,
-    live: isLive,
-    stream: "/stream.mp3",
-    hasAudioSink: Boolean(RTCAudioSink),
-    activeSink: Boolean(activeSink),
-    framesCount,
-    listeners: listeners.size
-  });
-});
-
-app.get("/status", (req, res) => {
-  res.status(200).json({
-    live: isLive,
-    framesCount,
-    lastFrameAt
-  });
 });
 
 app.get("/stream.mp3", (req, res) => {
-  openAudioStream(req, res);
-});
-
-const server = http.createServer(app);
-const wss = new WebSocket.Server({ server });
-
-wss.on("connection", (ws) => {
-  let pc = null;
-  let candidateQueue = [];
-
-  async function flushCandidates() {
-    if (!pc || !pc.remoteDescription) return;
-    while (candidateQueue.length > 0) {
-      const c = candidateQueue.shift();
-      try {
-        await pc.addIceCandidate(new RTCIceCandidate(c));
-      } catch {}
+  const accept = String(req.headers.accept || "");
+  if (accept.includes("audio/") && !accept.includes("text/html")) {
+    req.socket.setNoDelay(true);
+    res.writeHead(200, {
+      "Content-Type": "audio/webm",
+      "Transfer-Encoding": "chunked",
+      "Connection": "keep-alive",
+      "Cache-Control": "no-store"
+    });
+    if (webmInitChunk) {
+      try { res.write(webmInitChunk); } catch {}
     }
+    rawStreamClients.add(res);
+    const cleanup = () => rawStreamClients.delete(res);
+    req.on("close", cleanup);
+    req.on("error", cleanup);
+    res.on("error", cleanup);
+    return;
   }
 
-  ws.on("message", async (raw) => {
-    let msg;
-    try { msg = JSON.parse(raw.toString()); } catch { return; }
-    if (!msg || !msg.type) return;
-
-    if (msg.type === "webrtc-offer" && msg.sdp) {
-      if (pc) {
-        try { pc.close(); } catch {}
-      }
-      candidateQueue = [];
-
-      pc = new RTCPeerConnection({
-        iceServers: [
-          { urls: "stun:stun.l.google.com:19302" },
-          { urls: "stun:stun1.l.google.com:19302" }
-        ]
-      });
-
-      pc.ontrack = (event) => {
-        if (event.track && event.track.kind === "audio") {
-          attachAudioTrack(event.track);
-        }
-      };
-
-      pc.onicecandidate = (event) => {
-        if (event.candidate && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({
-            type: "webrtc-candidate",
-            candidate: event.candidate
-          }));
-        }
-      };
-
-      try {
-        await pc.setRemoteDescription({ type: "offer", sdp: msg.sdp });
-        const answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
-
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({
-            type: "webrtc-answer",
-            sdp: pc.localDescription.sdp
-          }));
-        }
-        await flushCandidates();
-      } catch (err) {
-        console.error("SDP error:", err.message);
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: "rtc-status", state: "error" }));
-        }
-      }
-    } else if (msg.type === "webrtc-candidate" && msg.candidate && pc) {
-      if (pc.remoteDescription) {
-        try {
-          await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
-        } catch {}
-      } else {
-        candidateQueue.push(msg.candidate);
-      }
-    } else if (msg.type === "stop-stream") {
-      cleanupSink();
-      if (pc) {
-        try { pc.close(); } catch {}
-        pc = null;
-      }
+  res.status(200).type("html").send(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1.0" />
+  <title>BiharFM Live Stream</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100dvh; background: #070709; color: #f4f4f6;
+      font-family: system-ui, -apple-system, sans-serif;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      gap: 16px; padding: 20px;
     }
+    h2 { font-size: 1.15rem; font-weight: 800; }
+    p { font-size: 0.85rem; color: #a1a1aa; }
+    audio { width: 100%; max-width: 420px; }
+  </style>
+</head>
+<body>
+  <h2>BiharFM Studio Live</h2>
+  <p id="st">Tap Play to listen live</p>
+  <audio id="aud" src="/feed" controls autoplay playsinline></audio>
+  <script>
+    const aud = document.getElementById("aud");
+    const st = document.getElementById("st");
+    aud.addEventListener("playing", () => { st.textContent = "Live Audio Playing"; });
+    aud.addEventListener("waiting", () => { st.textContent = "Waiting for live stream..."; });
+    aud.addEventListener("error", () => { st.textContent = "Stream offline — start broadcast on Host"; });
+  </script>
+</body>
+</html>`);
+});
+
+function relayLiveChunk(data) {
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+  if (!buf || !buf.length) return;
+
+  if (!webmInitChunk) {
+    webmInitChunk = Buffer.from(buf);
+  }
+  liveChunks += 1;
+
+  for (const res of rawStreamClients) {
+    if (res.writableEnded || res.destroyed) {
+      rawStreamClients.delete(res);
+      continue;
+    }
+    if (res.writableLength > 262144) {
+      try { res.end(); } catch {}
+      rawStreamClients.delete(res);
+      continue;
+    }
+    try {
+      res.write(buf);
+    } catch {
+      rawStreamClients.delete(res);
+    }
+  }
+}
+
+const server = http.createServer(app);
+const wss = new WebSocket.Server({
+  server,
+  maxPayload: 2 * 1024 * 1024
+});
+
+wss.on("connection", (ws) => {
+  console.log("Host WS connected");
+  ws.on("message", (data, isBinary) => {
+    if (isBinary || Buffer.isBuffer(data) || data instanceof ArrayBuffer) {
+      relayLiveChunk(data);
+      return;
+    }
+    try {
+      const msg = JSON.parse(data.toString());
+      if (msg && msg.type === "stop-stream") {
+        webmInitChunk = null;
+      }
+    } catch {}
   });
 
   ws.on("close", () => {
-    cleanupSink();
-    if (pc) {
-      try { pc.close(); } catch {}
-      pc = null;
+    console.log("Host WS closed");
+    if (wss.clients.size === 0) {
+      webmInitChunk = null;
     }
+  });
+
+  ws.on("error", (err) => {
+    console.error("WS client error:", err.message);
   });
 });
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log("WebRTC -> /stream.mp3 relay running on port", PORT);
+  console.log("Server running on port", PORT);
 });
