@@ -18,9 +18,14 @@ app.use((req, res, next) => {
 const listeners = new Set();
 let activeSink = null;
 let audioFramesCount = 0;
+let nonZeroFramesCount = 0;
+let lastSampleRate = 48000;
+let lastChannels = 1;
+let streamHeader = createStreamingWavHeader(48000, 1, 16);
+
 let pendingChunks = [];
 let pendingBytes = 0;
-const TARGET_CHUNK_BYTES = 9600; // ~100ms at 48kHz mono 16-bit
+const TARGET_CHUNK_BYTES = 9600;
 
 function createStreamingWavHeader(sampleRate = 48000, channels = 1, bitsPerSample = 16) {
   const byteRate = sampleRate * channels * (bitsPerSample / 8);
@@ -28,7 +33,7 @@ function createStreamingWavHeader(sampleRate = 48000, channels = 1, bitsPerSampl
   const buf = Buffer.alloc(44);
 
   buf.write("RIFF", 0);
-  buf.writeUInt32LE(0x7fffffff, 4);
+  buf.writeUInt32LE(0xffffffff, 4);
   buf.write("WAVE", 8);
   buf.write("fmt ", 12);
   buf.writeUInt32LE(16, 16);
@@ -39,20 +44,20 @@ function createStreamingWavHeader(sampleRate = 48000, channels = 1, bitsPerSampl
   buf.writeUInt16LE(blockAlign, 32);
   buf.writeUInt16LE(bitsPerSample, 34);
   buf.write("data", 36);
-  buf.writeUInt32LE(0x7fffffff, 40);
+  buf.writeUInt32LE(0xffffffff, 40);
 
   return buf;
 }
 
-const streamHeader = createStreamingWavHeader(48000, 1, 16);
-
 app.get("/", (req, res) => {
   res.status(200).json({
     ok: true,
-    service: "wertc-relay",
     hasAudioSink: Boolean(RTCAudioSink),
     activeSink: Boolean(activeSink),
     audioFramesCount,
+    nonZeroFramesCount,
+    lastSampleRate,
+    lastChannels,
     listeners: listeners.size
   });
 });
@@ -85,8 +90,29 @@ function broadcastAudio(buf) {
   }
 }
 
-function pushAudioPcm(samples) {
+function hasNonZeroSamples(int16Arr) {
+  for (let i = 0; i < int16Arr.length; i += 8) {
+    if (int16Arr[i] !== 0) return true;
+  }
+  return false;
+}
+
+function pushAudioPcm(samples, sampleRate, channels) {
   if (!samples || !samples.buffer) return;
+
+  const sr = Number(sampleRate) || 48000;
+  const ch = Number(channels) || 1;
+
+  if (sr !== lastSampleRate || ch !== lastChannels) {
+    lastSampleRate = sr;
+    lastChannels = ch;
+    streamHeader = createStreamingWavHeader(sr, ch, 16);
+  }
+
+  audioFramesCount += 1;
+  if (hasNonZeroSamples(samples)) {
+    nonZeroFramesCount += 1;
+  }
 
   const pcmBuf = Buffer.from(
     samples.buffer,
@@ -94,7 +120,6 @@ function pushAudioPcm(samples) {
     samples.byteLength
   );
 
-  audioFramesCount += 1;
   pendingChunks.push(pcmBuf);
   pendingBytes += pcmBuf.length;
 
@@ -117,17 +142,14 @@ function cleanupSink() {
 
 function attachAudioTrack(track) {
   cleanupSink();
-  if (!RTCAudioSink) {
-    console.error("RTCAudioSink not available in @roamhq/wrtc");
-    return;
-  }
+  if (!RTCAudioSink) return;
 
   const sink = new RTCAudioSink(track);
   activeSink = sink;
 
   sink.ondata = (event) => {
     if (!event || !event.samples) return;
-    pushAudioPcm(event.samples);
+    pushAudioPcm(event.samples, event.sampleRate, event.channelCount);
   };
 
   track.addEventListener("ended", () => {
