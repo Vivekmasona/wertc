@@ -2,11 +2,14 @@
   "name": "biharfm-webrtc-webm-relay",
   "version": "1.0.0",
   "main": "server.js",
+  "engines": {
+    "node": "22.x"
+  },
   "scripts": {
     "start": "node server.js"
   },
   "dependencies": {
-    "@roamhq/wrtc": "^0.4.11",
+    "@roamhq/wrtc": "^0.10.0",
     "express": "^4.21.2",
     "ws": "^8.18.0"
   }
